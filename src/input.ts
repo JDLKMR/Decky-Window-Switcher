@@ -1,42 +1,82 @@
-import { callable } from "@decky/api";
-import { addEventListener, removeEventListener } from "@decky/api";
+import { addEventListener, callable, removeEventListener } from "@decky/api";
 
-import { Label, PersistentMappingsState } from "./mappings";
-import { focusWindow } from "./window";
+import { ChordResolver, type TriggerState } from "./chords";
+import { type Action, settingsStore } from "./settings";
+import {
+  focusWindow,
+  getWindowInfos,
+  pickCycleTarget,
+  rememberFocused,
+  resolveWindow,
+  sortByStableOrder,
+} from "./window";
 
-export const TRIGGER_BUTTONS = ["L4", "L5", "R4", "R5"] as const;
+export { TRIGGER_BUTTONS } from "./chords";
+export type { TriggerState } from "./chords";
 
-export type TriggerButton = (typeof TRIGGER_BUTTONS)[number];
-export type TriggerState = Record<TriggerButton, boolean>;
+export type InputDevice = { name: string; streaming: boolean };
 
 export const startInputWatcher = callable<[], void>("start_input_watcher");
+export const getInputDevices = callable<[], InputDevice[]>("get_input_devices");
 
 let TRIGGER_HANDLER: ((triggerState: TriggerState) => void) | null = null;
 
-const handleTrigger =
-  (state: PersistentMappingsState) => (triggerState: TriggerState) => {
-    if (!state.enabled) {
-      return;
+// Actions run one at a time so that rapid presses don't race each other.
+let actionQueue: Promise<void> = Promise.resolve();
+
+async function performAction(action: Action) {
+  const windows = sortByStableOrder(await getWindowInfos());
+
+  if (action.type === "window") {
+    const target = resolveWindow(windows, action);
+    if (target) {
+      focusWindow(target.appId, target.windowInfo);
+      rememberFocused(target);
     }
+    return;
+  }
 
-    for (const [label, active] of Object.entries(triggerState)) {
-      if (!active) {
-        continue;
-      }
+  const target = pickCycleTarget(
+    windows,
+    action.direction,
+    settingsStore.get()
+  );
+  if (target) {
+    focusWindow(target.appId, target.windowInfo);
+    rememberFocused(target);
+  }
+}
 
-      const wInfo = state.mappings[label as Label];
+function runAction(action: Action) {
+  actionQueue = actionQueue
+    .then(() => performAction(action))
+    .catch((e) => console.error("Window Switcher: action failed", e));
+}
 
-      // If bound
-      if (wInfo) {
-        focusWindow(wInfo.appId, wInfo.windowInfo);
-      }
-    }
-  };
+export function createTriggerListener() {
+  const resolver = new ChordResolver(
+    (id) => settingsStore.get().bindings[id] !== undefined
+  );
 
-export function createTriggerListener(state: PersistentMappingsState) {
-  TRIGGER_HANDLER = addEventListener(
+  TRIGGER_HANDLER = addEventListener<[TriggerState]>(
     "button_state_changed",
-    handleTrigger(state)
+    (triggerState) => {
+      // Always feed the resolver so its view of the held buttons stays
+      // correct while the plugin is disabled.
+      const triggers = resolver.update(triggerState);
+
+      const { enabled, bindings } = settingsStore.get();
+      if (!enabled) {
+        return;
+      }
+
+      for (const id of triggers) {
+        const action = bindings[id];
+        if (action) {
+          runAction(action);
+        }
+      }
+    }
   );
 }
 
@@ -46,5 +86,6 @@ export function unregisterTriggerListener() {
       "button_state_changed",
       TRIGGER_HANDLER
     );
+    TRIGGER_HANDLER = null;
   }
 }

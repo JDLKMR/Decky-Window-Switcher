@@ -1,6 +1,6 @@
 {
   "name": "decky-window-switcher",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "description": "Quick switching between windows using gamepad bindings.",
   "type": "module",
   "scripts": {

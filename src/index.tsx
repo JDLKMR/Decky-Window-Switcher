@@ -1,86 +1,400 @@
 import {
-  PanelSection,
-  staticClasses,
+  ButtonItem,
   DropdownItem,
-  ToggleField,
+  Field,
+  PanelSection,
   PanelSectionRow,
+  staticClasses,
+  TextField,
+  ToggleField,
 } from "@decky/ui";
 import { definePlugin } from "@decky/api";
-import { useContext, useEffect, useState } from "react";
+import { type ChangeEvent, useEffect, useState } from "react";
 import { FaRegWindowRestore } from "react-icons/fa";
 
-import { type AppWindowInfo, getWindowInfos } from "./window";
-import {
-  MappingsContext,
-  MappingsContextProvider,
-  type PersistentMappingsState,
-} from "./mappings";
+import { PAIR_TRIGGERS, SINGLE_TRIGGERS, type TriggerId } from "./chords";
 import {
   createTriggerListener,
+  getInputDevices,
+  type InputDevice,
   startInputWatcher,
-  TRIGGER_BUTTONS,
   unregisterTriggerListener,
 } from "./input";
+import {
+  type Action,
+  type Exclusion,
+  sanitizePatterns,
+  type Settings,
+  settingsStore,
+} from "./settings";
+import { useSettings } from "./useSettings";
+import {
+  type AppWindowInfo,
+  getMainRunningApp,
+  getWindowInfos,
+} from "./window";
 
-function Content() {
-  const { mappings, setMapping, enabled, toggleEnabled } =
-    useContext(MappingsContext);
+const NONE = "none";
+const CYCLE_NEXT = "cycle:next";
+const CYCLE_PREV = "cycle:prev";
 
-  const [windowInfos, setWindowInfos] = useState<AppWindowInfo[]>([]);
+function actionToValue(action: Action | undefined): string {
+  if (!action) {
+    return NONE;
+  }
+  if (action.type === "cycle") {
+    return action.direction === "next" ? CYCLE_NEXT : CYCLE_PREV;
+  }
+  return `win:${action.appId}:${action.windowId}`;
+}
 
-  useEffect(() => {
-    (async function () {
-      const wInfos = await getWindowInfos();
-      setWindowInfos(wInfos);
-    })();
-  }, []);
+function triggerLabel(id: TriggerId): string {
+  return id.replace("+", " + ");
+}
+
+function setBinding(id: TriggerId, action: Action | undefined) {
+  settingsStore.update((current) => {
+    const bindings = { ...current.bindings };
+    if (action) {
+      bindings[id] = action;
+    } else {
+      delete bindings[id];
+    }
+    return { ...current, bindings };
+  });
+}
+
+function BindingDropdown({
+  id,
+  settings,
+  windowInfos,
+}: {
+  id: TriggerId;
+  settings: Settings;
+  windowInfos: AppWindowInfo[];
+}) {
+  const label = `Trigger: ${triggerLabel(id)}`;
+  const action = settings.bindings[id];
+  const value = actionToValue(action);
+
+  const options = [
+    { data: NONE, label: "Unassigned" },
+    { data: CYCLE_NEXT, label: "Cycle: next window" },
+    { data: CYCLE_PREV, label: "Cycle: previous window" },
+    ...windowInfos.map((winfo) => ({
+      data: actionToValue({
+        type: "window",
+        appId: winfo.appId,
+        windowId: winfo.windowInfo.windowid,
+        title: winfo.windowInfo.strTitle,
+      }),
+      label: `Window: ${winfo.windowInfo.strTitle}`,
+    })),
+  ];
+
+  // Keep a saved window binding visible even when that window isn't open.
+  if (action?.type === "window" && !options.some((o) => o.data === value)) {
+    options.push({ data: value, label: `Window: ${action.title} (not open)` });
+  }
 
   return (
-    <PanelSection title="Mappings">
+    <DropdownItem
+      label={label}
+      menuLabel={label}
+      rgOptions={options}
+      selectedOption={value}
+      onChange={({ data }: { data: string }) => {
+        if (data === NONE) {
+          setBinding(id, undefined);
+        } else if (data === CYCLE_NEXT) {
+          setBinding(id, { type: "cycle", direction: "next" });
+        } else if (data === CYCLE_PREV) {
+          setBinding(id, { type: "cycle", direction: "prev" });
+        } else {
+          const winfo = windowInfos.find(
+            (w) =>
+              actionToValue({
+                type: "window",
+                appId: w.appId,
+                windowId: w.windowInfo.windowid,
+                title: w.windowInfo.strTitle,
+              }) === data
+          );
+          if (winfo) {
+            setBinding(id, {
+              type: "window",
+              appId: winfo.appId,
+              windowId: winfo.windowInfo.windowid,
+              title: winfo.windowInfo.strTitle,
+            });
+          }
+        }
+      }}
+    />
+  );
+}
+
+function ExclusionEditor({
+  exclusion,
+  onChange,
+  windowInfos,
+}: {
+  exclusion: Exclusion;
+  onChange: (exclusion: Exclusion) => void;
+  windowInfos: AppWindowInfo[];
+}) {
+  const [draft, setDraft] = useState("");
+
+  const addPattern = (pattern: string) => {
+    onChange({
+      ...exclusion,
+      patterns: sanitizePatterns([...exclusion.patterns, pattern]),
+    });
+  };
+
+  const addableWindows = windowInfos.filter(
+    (w) => !exclusion.patterns.includes(w.windowInfo.strTitle.trim())
+  );
+
+  return (
+    <>
       <PanelSectionRow>
         <ToggleField
-          label="Enable"
-          bottomSeparator="standard"
-          checked={enabled}
-          onChange={toggleEnabled}
+          label="Exclude windows from cycling"
+          description="Windows matching a pattern below are skipped when cycling."
+          checked={exclusion.enabled}
+          onChange={(enabled: boolean) => onChange({ ...exclusion, enabled })}
         />
       </PanelSectionRow>
-      {TRIGGER_BUTTONS.map((button) => {
-        const label = `Trigger: ${button}`;
-        const currentWindowId = mappings[button]?.windowInfo.windowid;
-        const currentIndex = windowInfos.findIndex(
-          (info) => info.windowInfo.windowid == currentWindowId
-        );
-
-        return (
-          <PanelSectionRow key={button}>
+      {exclusion.enabled && (
+        <>
+          {exclusion.patterns.map((pattern) => (
+            <PanelSectionRow key={pattern}>
+              <ButtonItem
+                layout="below"
+                onClick={() =>
+                  onChange({
+                    ...exclusion,
+                    patterns: exclusion.patterns.filter((p) => p !== pattern),
+                  })
+                }
+              >
+                Remove: {pattern}
+              </ButtonItem>
+            </PanelSectionRow>
+          ))}
+          <PanelSectionRow>
+            <TextField
+              label="New pattern"
+              description="Window title; use * as a wildcard, e.g. *Tracker*. Not case-sensitive."
+              value={draft}
+              onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                setDraft(e.target.value)
+              }
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={draft.trim() === ""}
+              onClick={() => {
+                addPattern(draft);
+                setDraft("");
+              }}
+            >
+              Add pattern
+            </ButtonItem>
+          </PanelSectionRow>
+          <PanelSectionRow>
             <DropdownItem
-              label={label}
-              menuLabel={label}
-              rgOptions={windowInfos.map((winfo, index) => ({
+              label="Add an open window"
+              menuLabel="Add an open window"
+              strDefaultLabel="Select a window"
+              rgOptions={addableWindows.map((w, index) => ({
                 data: index,
-                label: winfo.windowInfo.strTitle,
+                label: w.windowInfo.strTitle,
               }))}
-              selectedOption={currentIndex != -1 ? currentIndex : undefined}
-              onChange={({ data }) => {
-                setMapping(button, windowInfos[data]);
+              selectedOption={undefined}
+              onChange={({ data }: { data: number }) => {
+                const winfo = addableWindows[data];
+                if (winfo) {
+                  addPattern(winfo.windowInfo.strTitle);
+                }
               }}
             />
           </PanelSectionRow>
-        );
-      })}
-    </PanelSection>
+        </>
+      )}
+    </>
+  );
+}
+
+function setGlobalExclusion(exclusion: Exclusion) {
+  settingsStore.update((current) => ({ ...current, exclusion }));
+}
+
+function setGameOverride(
+  appId: number,
+  name: string,
+  change: (previous: Exclusion | undefined) => {
+    active: boolean;
+    exclusion: Exclusion;
+  }
+) {
+  settingsStore.update((current) => {
+    const key = String(appId);
+    const previous = current.gameOverrides[key];
+    const next = change(previous?.exclusion);
+    return {
+      ...current,
+      gameOverrides: {
+        ...current.gameOverrides,
+        [key]: { name, ...next },
+      },
+    };
+  });
+}
+
+function Content() {
+  const settings = useSettings();
+
+  const [windowInfos, setWindowInfos] = useState<AppWindowInfo[]>([]);
+  const [devices, setDevices] = useState<InputDevice[]>([]);
+  const [showPairs, setShowPairs] = useState(() =>
+    PAIR_TRIGGERS.some((id) => settingsStore.get().bindings[id] !== undefined)
+  );
+
+  useEffect(() => {
+    (async function () {
+      setWindowInfos(await getWindowInfos());
+    })().catch((e) => console.error("Window Switcher: failed to list windows", e));
+
+    (async function () {
+      setDevices(await getInputDevices());
+    })().catch((e) => console.error("Window Switcher: failed to list devices", e));
+  }, []);
+
+  const mainApp = getMainRunningApp();
+  const override = mainApp
+    ? settings.gameOverrides[String(mainApp.appId)]
+    : undefined;
+
+  const controllers =
+    devices.length === 0
+      ? "None detected"
+      : devices
+          .map((d) => (d.streaming ? d.name : `${d.name} (no input yet)`))
+          .join(", ");
+
+  return (
+    <>
+      <PanelSection title="Mappings">
+        <PanelSectionRow>
+          <ToggleField
+            label="Enable"
+            bottomSeparator="standard"
+            checked={settings.enabled}
+            onChange={(enabled: boolean) =>
+              settingsStore.update((current) => ({ ...current, enabled }))
+            }
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <Field
+            label="Controllers"
+            description={controllers}
+            bottomSeparator="standard"
+          />
+        </PanelSectionRow>
+        {SINGLE_TRIGGERS.map((id) => (
+          <PanelSectionRow key={id}>
+            <BindingDropdown
+              id={id}
+              settings={settings}
+              windowInfos={windowInfos}
+            />
+          </PanelSectionRow>
+        ))}
+      </PanelSection>
+
+      <PanelSection title="Two-button mappings">
+        <PanelSectionRow>
+          <ToggleField
+            label="Show two-button mappings"
+            description="Hold both buttons together. A single button that is part of a mapped pair triggers when released instead of when pressed."
+            checked={showPairs}
+            onChange={setShowPairs}
+          />
+        </PanelSectionRow>
+        {showPairs &&
+          PAIR_TRIGGERS.map((id) => (
+            <PanelSectionRow key={id}>
+              <BindingDropdown
+                id={id}
+                settings={settings}
+                windowInfos={windowInfos}
+              />
+            </PanelSectionRow>
+          ))}
+      </PanelSection>
+
+      <PanelSection title="Window cycling">
+        <ExclusionEditor
+          exclusion={settings.exclusion}
+          onChange={setGlobalExclusion}
+          windowInfos={windowInfos}
+        />
+      </PanelSection>
+
+      {mainApp && (
+        <PanelSection title={`Override for ${mainApp.name}`}>
+          <PanelSectionRow>
+            <DropdownItem
+              label="Exclusions for this game"
+              menuLabel="Exclusions for this game"
+              rgOptions={[
+                { data: "global", label: "Use global settings" },
+                { data: "override", label: "Override for this game" },
+              ]}
+              selectedOption={override?.active ? "override" : "global"}
+              onChange={({ data }: { data: string }) =>
+                setGameOverride(mainApp.appId, mainApp.name, (previous) => ({
+                  active: data === "override",
+                  // Start from a copy of the global rules the first time.
+                  exclusion: previous ?? {
+                    ...settings.exclusion,
+                    patterns: [...settings.exclusion.patterns],
+                  },
+                }))
+              }
+            />
+          </PanelSectionRow>
+          {override?.active && (
+            <ExclusionEditor
+              exclusion={override.exclusion}
+              onChange={(exclusion) =>
+                setGameOverride(mainApp.appId, mainApp.name, () => ({
+                  active: true,
+                  exclusion,
+                }))
+              }
+              windowInfos={windowInfos}
+            />
+          )}
+        </PanelSection>
+      )}
+    </>
   );
 }
 
 export default definePlugin(() => {
-  const state: PersistentMappingsState = {
-    mappings: {},
-    enabled: true,
-  };
-
-  createTriggerListener(state);
-  startInputWatcher();
+  settingsStore
+    .load()
+    .catch((e) => console.error("Window Switcher: failed to load", e));
+  createTriggerListener();
+  startInputWatcher().catch((e) =>
+    console.error("Window Switcher: failed to start input watcher", e)
+  );
 
   return {
     // The name shown in various decky menus
@@ -88,18 +402,15 @@ export default definePlugin(() => {
     // The element displayed at the top of your plugin's menu
     titleView: <div className={staticClasses.Title}>Window Switcher</div>,
     // The content of your plugin's menu
-    content: (
-      <MappingsContextProvider state={state}>
-        <Content />
-      </MappingsContextProvider>
-    ),
+    content: <Content />,
     alwaysRender: true,
     // The icon displayed in the plugin list
     icon: <FaRegWindowRestore />,
     // The function triggered when your plugin unloads
     onDismount() {
-      console.log("Unloading decky-window-switcher");
+      console.log("Unloading Window Switcher");
       unregisterTriggerListener();
+      settingsStore.dispose();
     },
   };
 });
