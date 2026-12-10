@@ -3,6 +3,7 @@ import json
 import os
 import struct
 import threading
+import time
 from typing import Callable, Dict, List, Optional
 
 # The decky plugin module is located at decky-loader/plugin
@@ -36,10 +37,33 @@ TRITON_BIT_R4 = 1 << 7
 TRITON_BIT_R5 = 1 << 8
 TRITON_BIT_L4 = 1 << 17
 TRITON_BIT_L5 = 1 << 18
+TRITON_BIT_A = 1 << 0
+TRITON_BIT_QAM = 1 << 4
+TRITON_BIT_STEAM = 1 << 16
+TRITON_BIT_L3 = 1 << 15
+TRITON_BIT_B = 1 << 1
+TRITON_BIT_R3 = 1 << 5
+
+# Holding Steam/QAM + B force quits the game, so only a shorter tap counts.
+B_TAP_SECONDS = 0.5
+
+# Left stick X/Y (two int16) in each controller's state report.
+TRITON_LEFT_STICK_OFFSET = 10
+DECK_LEFT_STICK_OFFSET = 48
+
+# How far the stick must move sideways to count, and how close to centre it
+# must return before it can count again (full deflection is 32767).
+STICK_PRESS = 20000
+STICK_RELEASE = 12000
 
 VENDOR_USAGE_PAGE_MIN = 0xFF00
 
-BUTTONS = ("L4", "L5", "R4", "R5")
+# SYS_* are virtual buttons: an input used while Steam or QAM is held.
+BUTTONS = (
+    "L4", "L5", "R4", "R5",
+    "SYS_A", "SYS_B", "SYS_L4", "SYS_L5", "SYS_R4", "SYS_R5", "SYS_L3", "SYS_R3",
+    "SYS_LS_LEFT", "SYS_LS_RIGHT",
+)
 
 SCAN_INTERVAL_SECONDS = 2.0
 READ_TIMEOUT_MS = 250
@@ -54,7 +78,7 @@ def _empty_state() -> Dict[str, bool]:
 
 def decode_deck(data: bytes) -> Optional[Dict[str, bool]]:
     """Decode a Steam Deck controller report."""
-    if len(data) < 16:
+    if len(data) < DECK_LEFT_STICK_OFFSET + 4:
         return None
 
     # See https://github.com/libsdl-org/SDL/blob/089dc86bcfebe6737965fcb4db9c36bcb2fbc7da/src/joystick/hidapi/steam/controller_structs.h#L432
@@ -72,12 +96,20 @@ def decode_deck(data: bytes) -> Optional[Dict[str, bool]]:
         "L5": bool(ul_buttons & (1 << 15)),
         "R4": bool(ul_upper_buttons & (1 << 10)),
         "R5": bool(ul_buttons & (1 << 16)),
+        "A": bool(ul_buttons & (1 << 7)),
+        "L3": bool(ul_buttons & (1 << 22)),
+        "B": bool(ul_buttons & (1 << 5)),
+        "R3": bool(ul_buttons & (1 << 26)),
+        "LX": struct.unpack_from("<h", data, DECK_LEFT_STICK_OFFSET)[0],
+        "LY": struct.unpack_from("<h", data, DECK_LEFT_STICK_OFFSET + 2)[0],
+        # Steam is bit 13 of ulButtons, QAM is bit 18 of ulUpperButtons
+        "MOD": bool(ul_buttons & (1 << 13)) or bool(ul_upper_buttons & (1 << 18)),
     }
 
 
 def decode_triton(data: bytes) -> Optional[Dict[str, bool]]:
     """Decode a Steam Controller (2026) state report."""
-    if len(data) < TRITON_BUTTONS_OFFSET + 4:
+    if len(data) < TRITON_LEFT_STICK_OFFSET + 4:
         return None
     if data[0] not in TRITON_STATE_REPORT_IDS:
         return None
@@ -88,7 +120,74 @@ def decode_triton(data: bytes) -> Optional[Dict[str, bool]]:
         "L5": bool(buttons & TRITON_BIT_L5),
         "R4": bool(buttons & TRITON_BIT_R4),
         "R5": bool(buttons & TRITON_BIT_R5),
+        "A": bool(buttons & TRITON_BIT_A),
+        "L3": bool(buttons & TRITON_BIT_L3),
+        "B": bool(buttons & TRITON_BIT_B),
+        "R3": bool(buttons & TRITON_BIT_R3),
+        "LX": struct.unpack_from("<h", data, TRITON_LEFT_STICK_OFFSET)[0],
+        "LY": struct.unpack_from("<h", data, TRITON_LEFT_STICK_OFFSET + 2)[0],
+        "MOD": bool(buttons & (TRITON_BIT_STEAM | TRITON_BIT_QAM)),
     }
+
+
+class SystemCombo:
+    """Turns raw state into the virtual SYS_* buttons.
+
+    Steam/QAM has to be down when the other input is first used. A button used
+    that way stays claimed until released, so it never also counts as a plain
+    L4/L5 press, even if Steam/QAM is let go first.
+    """
+
+    def __init__(self):
+        self.was_down = dict.fromkeys(("A", "B", "L3", "R3", "L4", "L5", "R4", "R5"), False)
+        self.b_pressed_at = 0.0
+        self.claimed = set()
+        self.stick_centred = False
+        self.stick_side: Optional[str] = None
+
+    def apply(self, state: dict, now: Optional[float] = None) -> Dict[str, bool]:
+        now = time.monotonic() if now is None else now
+        mod = state.pop("MOD")
+        down = {button: state.pop(button) for button in ("A", "B", "L3", "R3")}
+        down.update({button: state[button] for button in ("L4", "L5", "R4", "R5")})
+
+        # SYS_B is a one-report pulse, sent when a short tap is released.
+        b_tapped = (
+            not down["B"]
+            and "B" in self.claimed
+            and now - self.b_pressed_at < B_TAP_SECONDS
+        )
+        if down["B"] and not self.was_down["B"]:
+            self.b_pressed_at = now
+
+        for button, is_down in down.items():
+            if not is_down:
+                self.claimed.discard(button)
+            elif mod and not self.was_down[button]:
+                self.claimed.add(button)
+            self.was_down[button] = is_down
+            state[f"SYS_{button}"] = mod and button in self.claimed
+
+        state["SYS_B"] = b_tapped
+
+        for button in ("L4", "L5", "R4", "R5"):
+            if button in self.claimed:
+                state[button] = False
+
+        x, y = state.pop("LX"), state.pop("LY")
+        if abs(x) < STICK_RELEASE:
+            self.stick_centred = True
+            self.stick_side = None
+        elif abs(x) >= STICK_PRESS and self.stick_centred:
+            self.stick_centred = False
+            # Mostly vertical movement is SteamOS's brightness shortcut.
+            if mod and abs(x) > abs(y):
+                self.stick_side = "LEFT" if x < 0 else "RIGHT"
+        if not mod:
+            self.stick_side = None
+        state["SYS_LS_LEFT"] = self.stick_side == "LEFT"
+        state["SYS_LS_RIGHT"] = self.stick_side == "RIGHT"
+        return state
 
 
 class Candidate:
@@ -155,6 +254,7 @@ class Reader(threading.Thread):
             with hid.Device(path=path) as dev:
                 decky.logger.info(f"Listening for input on {path!r} ({self.candidate.label})")
                 logged_first_report = False
+                combo = SystemCombo()
 
                 while not self.watcher.stop_event.is_set():
                     # Use a timeout so that we notice when we are asked to stop
@@ -174,7 +274,7 @@ class Reader(threading.Thread):
                             f"First state report from {self.candidate.label}: {data[:16].hex()}"
                         )
                     self.streaming = True
-                    self.watcher.update(path, state)
+                    self.watcher.update(path, combo.apply(state))
         except Exception as e:  # noqa: BLE001 - device errors are expected on unplug
             self.error = str(e) or e.__class__.__name__
         finally:

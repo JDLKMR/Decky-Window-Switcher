@@ -1,6 +1,11 @@
 import { addEventListener, callable, removeEventListener } from "@decky/api";
 
-import { ChordResolver, type TriggerState } from "./chords";
+import {
+  ChordResolver,
+  STICK_LEFT,
+  STICK_RIGHT,
+  type TriggerState,
+} from "./chords";
 import { type Action, settingsStore } from "./settings";
 import {
   focusWindow,
@@ -65,13 +70,17 @@ export function createTriggerListener() {
       // correct while the plugin is disabled.
       const triggers = resolver.update(triggerState);
 
-      const { enabled, bindings } = settingsStore.get();
+      const { enabled, bindings, stickCycle } = settingsStore.get();
       if (!enabled) {
         return;
       }
 
       for (const id of triggers) {
-        const action = bindings[id];
+        let action: Action | undefined = bindings[id];
+        if (stickCycle && (id === STICK_LEFT || id === STICK_RIGHT)) {
+          const direction = id === STICK_LEFT ? "prev" : "next";
+          action = { type: "cycle", direction };
+        }
         if (action) {
           runAction(action);
         }

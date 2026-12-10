@@ -36,6 +36,8 @@ export type GameOverride = {
 export type Settings = {
   version: 1;
   enabled: boolean;
+  /** Steam/QAM + left stick left/right cycles windows. */
+  stickCycle: boolean;
   bindings: Record<TriggerId, Action>;
   exclusion: Exclusion;
   /** Keyed by app ID. */
@@ -55,6 +57,7 @@ export function defaultSettings(): Settings {
   return {
     version: 1,
     enabled: true,
+    stickCycle: false,
     bindings: {},
     exclusion: defaultExclusion(),
     gameOverrides: {},
@@ -131,6 +134,8 @@ export function sanitizeSettings(raw: unknown): Settings {
   if (typeof raw.enabled === "boolean") {
     settings.enabled = raw.enabled;
   }
+
+  settings.stickCycle = raw.stickCycle === true;
 
   if (isRecord(raw.bindings)) {
     for (const [id, rawAction] of Object.entries(raw.bindings)) {

@@ -8,6 +8,10 @@ buttons on your Steam Deck or Steam Controller.
 
 ## Features
 
+- Bind Steam/QAM + A, B (short tap), L4, L5, R4, R5, or either stick click to
+  the same actions, and
+  optionally cycle windows with Steam/QAM + Left Stick left/right. SteamOS still
+  sees these inputs, so any shortcut of its own for a combo also runs.
 - Bind L4, L5, R4, and R5 to focus a specific window, or to cycle to the
   next/previous open window.
 - Works with the Steam Deck's built-in controls and the Steam Controller (2026),

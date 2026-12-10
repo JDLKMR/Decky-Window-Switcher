@@ -12,7 +12,12 @@ import { definePlugin } from "@decky/api";
 import { type ChangeEvent, useEffect, useState } from "react";
 import { FaRegWindowRestore } from "react-icons/fa";
 
-import { PAIR_TRIGGERS, SINGLE_TRIGGERS, type TriggerId } from "./chords";
+import {
+  PAIR_TRIGGERS,
+  SINGLE_TRIGGERS,
+  SYSTEM_TRIGGERS,
+  type TriggerId,
+} from "./chords";
 import {
   createTriggerListener,
   getInputDevices,
@@ -49,6 +54,14 @@ function actionToValue(action: Action | undefined): string {
 }
 
 function triggerLabel(id: TriggerId): string {
+  if (id.startsWith("SYS_")) {
+    const button = id
+      .slice(4)
+      .replace(/^B$/, "B (tap)")
+      .replace("L3", "Left Stick Click")
+      .replace("R3", "Right Stick Click");
+    return `Steam/QAM + ${button}`;
+  }
   return id.replace("+", " + ");
 }
 
@@ -315,6 +328,28 @@ function Content() {
             />
           </PanelSectionRow>
         ))}
+      </PanelSection>
+
+      <PanelSection title="Steam/QAM mappings">
+        {SYSTEM_TRIGGERS.map((id) => (
+          <PanelSectionRow key={id}>
+            <BindingDropdown
+              id={id}
+              settings={settings}
+              windowInfos={windowInfos}
+            />
+          </PanelSectionRow>
+        ))}
+        <PanelSectionRow>
+          <ToggleField
+            label="Steam/QAM + Left Stick cycles"
+            description="Flick left for the previous window, right for the next."
+            checked={settings.stickCycle}
+            onChange={(stickCycle: boolean) =>
+              settingsStore.update((current) => ({ ...current, stickCycle }))
+            }
+          />
+        </PanelSectionRow>
       </PanelSection>
 
       <PanelSection title="Two-button mappings">
