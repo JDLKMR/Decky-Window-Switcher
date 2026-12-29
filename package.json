@@ -1,7 +1,7 @@
 {
   "name": "window-switcher",
-  "version": "1.0.1",
-  "description": "Quick switching between windows using gamepad bindings.",
+  "version": "1.0.2",
+  "description": "A Decky Loader plugin that lets you bind shortcuts for quickly switching windows.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

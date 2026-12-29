@@ -9,7 +9,13 @@ import {
   ToggleField,
 } from "@decky/ui";
 import { definePlugin } from "@decky/api";
-import { type ChangeEvent, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { FaRegWindowRestore } from "react-icons/fa";
 
 import {
@@ -268,22 +274,57 @@ function setGameOverride(
   });
 }
 
+/** Puts the panel at the top now, and again the moment anything scrolls it
+ *  while it settles. A scroll event arrives before that position is drawn. */
+function holdPanelAtTop(from: Element | null): () => void {
+  const parents: Element[] = [];
+  for (let el = from?.parentElement; el; el = el.parentElement) parents.push(el);
+  const toTop = () => parents.forEach((el) => { if (el.scrollTop > 0) el.scrollTop = 0; });
+  const stop = () => parents.forEach((el) => el.removeEventListener("scroll", toTop));
+  toTop();
+  parents.forEach((el) => el.addEventListener("scroll", toTop));
+  const timers = [50, 150, 350].map((ms) => setTimeout(toTop, ms));
+  timers.push(setTimeout(stop, 400));
+  return () => {
+    timers.forEach(clearTimeout);
+    stop();
+  };
+}
+
+// Last lists seen, so the panel's first frame doesn't start out empty.
+let cachedWindows: AppWindowInfo[] = [];
+let cachedDevices: InputDevice[] = [];
+
+async function refreshWindows(): Promise<AppWindowInfo[]> {
+  cachedWindows = await getWindowInfos();
+  return cachedWindows;
+}
+
+async function refreshDevices(): Promise<InputDevice[]> {
+  cachedDevices = await getInputDevices();
+  return cachedDevices;
+}
+
 function Content() {
   const settings = useSettings();
 
-  const [windowInfos, setWindowInfos] = useState<AppWindowInfo[]>([]);
-  const [devices, setDevices] = useState<InputDevice[]>([]);
+  // Open the panel at the top before it's painted. Nothing is focused.
+  const topRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => holdPanelAtTop(topRef.current), []);
+
+  const [windowInfos, setWindowInfos] = useState<AppWindowInfo[]>(cachedWindows);
+  const [devices, setDevices] = useState<InputDevice[]>(cachedDevices);
   const [showPairs, setShowPairs] = useState(() =>
     PAIR_TRIGGERS.some((id) => settingsStore.get().bindings[id] !== undefined)
   );
 
   useEffect(() => {
     (async function () {
-      setWindowInfos(await getWindowInfos());
+      setWindowInfos(await refreshWindows());
     })().catch((e) => console.error("Window Switcher: failed to list windows", e));
 
     (async function () {
-      setDevices(await getInputDevices());
+      setDevices(await refreshDevices());
     })().catch((e) => console.error("Window Switcher: failed to list devices", e));
   }, []);
 
@@ -301,6 +342,7 @@ function Content() {
 
   return (
     <>
+      <div ref={topRef} style={{ display: "none" }} />
       <PanelSection title="Mappings">
         <PanelSectionRow>
           <ToggleField
@@ -427,8 +469,13 @@ export default definePlugin(() => {
     .load()
     .catch((e) => console.error("Window Switcher: failed to load", e));
   createTriggerListener();
-  startInputWatcher().catch((e) =>
-    console.error("Window Switcher: failed to start input watcher", e)
+  startInputWatcher()
+    .then(refreshDevices)
+    .catch((e) =>
+      console.error("Window Switcher: failed to start input watcher", e)
+    );
+  refreshWindows().catch((e) =>
+    console.error("Window Switcher: failed to list windows", e)
   );
 
   return {
